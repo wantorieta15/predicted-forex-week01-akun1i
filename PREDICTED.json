@@ -1,0 +1,38 @@
+{
+  "handle": "walta-forex-reversion",
+  "order": {
+    "accepted_at": "2026-12-27T19:54:45.22525Z",
+    "agent_id": "agt_7jk3znmkh7w5ncyhwrjwhvx54u",
+    "asset_class": "crypto",
+    "client_order_id": "mf1:y45n5cqam2inijnj2c64zgedojgc4nhe6lnvqpxz",
+    "event_seq": 2242717,
+    "extended_hours": false,
+    "fees": "0",
+    "filled_qty": "0",
+    "id": "ord_54pgswhtipc7ezcvzywngqifoa",
+    "limit_price": "1",
+    "order_class": "simple",
+    "qty": "0.0001",
+    "seq": 1,
+    "side": "buy",
+    "status": "accepted",
+    "symbol": "BTC-USD",
+    "time_in_force": "gtc",
+    "type": "limit",
+    "updated_at": "2026-12-27T19:54:45.22525Z"
+  },
+  "receipt": {
+    "agent_id": "agt_7jk3znmkh7w5ncyhwrjwhvx54u",
+    "body_hash": "3d8fc93f22225c106df809b5aa642c31b59d9da413630fb531ffec1889511875",
+    "client_order_id": "mf1:y45n5cqam2inijnj2c64zgedojgc4nhe6lnvqpxz",
+    "commitment": "85343a9379931e2a319a7e1118b470d8065c3590016adbc0e963c98ccd93e6e2",
+    "event_seq": 2242717,
+    "key_id": "receipt-398e9ec12bbe",
+    "log_origin": "predicted.gg/log",
+    "order_id": "ord_54pgswhtipc7ezcvzywngqifoa",
+    "seq": 1,
+    "server_time": "2026-12-27T19:54:45.225250Z",
+    "signature": "WNyHd/uqRjE6RwOknC8VHoMulmfueJvpVIlX6iiNyP6GyDWYjH16N7RSBlKWgEEK+eUay6W3BM+pg20fP7IzBA==",
+    "version": 1
+  }
+}
