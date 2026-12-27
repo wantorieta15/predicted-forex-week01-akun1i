@@ -193,8 +193,8 @@ def usd_per_unit(symbol, price, prices):
     return price
 
 
-def place(symbol, side, qty, state):
-    """Kirim satu order market IOC, kembalikan qty yang terisi."""
+def place(symbol, side, qty, notional_usd, state):
+    """Kirim satu order market notional GTC, kembalikan qty terisi."""
     state["seq"] += 1
     tag = "mf1.{}.{}".format(COMMIT8, state["seq"])
     if DRY_RUN:
@@ -208,8 +208,8 @@ def place(symbol, side, qty, state):
             "asset_class": "fx",
             "side": side,
             "type": "market",
-            "qty": str(int(qty)),
-            "time_in_force": "ioc",
+            "notional": "{:.2f}".format(notional_usd),
+            "time_in_force": "gtc",
         },
     )
     order = response.get("order", response)
@@ -240,7 +240,7 @@ def trade_delta(symbol, delta_usd, price, state, prices):
         qty = chunk / unit
         if qty < 1:
             break
-        result = place(symbol, side, qty, state)
+        result = place(symbol, side, qty, chunk, state)
         filled = result["filled"]
         if filled > 0:
             fills += 1
