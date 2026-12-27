@@ -5,7 +5,8 @@ Signal: for each MASSIVE_FX pair, 10-trading-day return of daily closes
 (Yahoo Finance public chart API). Weight is proportional to the negative
 return (fade the move), normalised so gross exposure is 10x equity, with a
 per-pair cap of 2.2x equity. Rebalance daily; intraday guard flattens when
-the trading day is down 2% from its start equity. Orders are sliced to
+the trading day is down 2% from its start equity (checked every 30 min).
+Orders are sliced to
 $10,000 notional and tagged mf1.<commit8>.<seq> with a persistent seq.
 
 Modes (MODE env): rebalance | resize | guard | flatten
