@@ -1,40 +1,43 @@
-#!/usr/bin/env python3
-"""Walta Forex Reversion: fade10_20 mean-reversion bot for predicted-forex-week-01.
+"""Walta Forex Reversion.
 
-Signal: for each MASSIVE_FX pair, 10-trading-day return of daily closes
-(Yahoo Finance public chart API). Weight is proportional to the negative
-return (fade the move), normalised so gross exposure is 10x equity, with a
-per-pair cap of 2.2x equity. Rebalance daily; intraday guard flattens when
-the trading day is down 2% from its start equity (checked every 30 min).
-Orders are sliced to
-$10,000 notional and tagged mf1.<commit8>.<seq> with a persistent seq.
+Bot live untuk bounty predicted-forex-week-01 dengan strategi
+fade10_20 mean-reversion: sinyalnya adalah return 10 hari terakhir
+dari tiap pair, dan posisinya melawan arah gerakan itu (pair yang
+naik dijual, pair yang turun dibeli).
 
-Modes (MODE env): rebalance | resize | guard | flatten
-  resize = flatten everything (sliced), then open targets (sliced). Used
-           after a resubmit so >=80% of fills carry the new commit tag.
-DRY_RUN=1 prints the plan and sends no orders.
-State (seq, day start equity) lives in STATE_FILE (default ./state.json,
-override with FOREX_STATE). API key via CT_API_KEY env only.
+Sizing: gross exposure 10x equity, dibatasi cap 2,2x per pair.
+Guard intraday: bila equity hari berjalan turun 2% dari equity awal
+hari, semua posisi di-flatten. Order dikirim dalam slice $10.000
+dengan client_order_id berformat mf1.<commit8>.<seq>.
+
+Mode dipilih lewat env MODE=rebalance|resize|guard|flatten.
+State (nomor urut order dan equity awal hari) disimpan di
+STATE_FILE. API key hanya dibaca dari env CT_API_KEY, tidak pernah
+ditulis di repo.
 """
+
 import json
-import math
 import os
 import time
 import urllib.request
 from datetime import datetime, timezone
 
-API = os.environ.get("CT_API_URL", "https://api.predicted.gg").rstrip("/")
-KEY = os.environ.get("CT_API_KEY", "")
+API_URL = os.environ.get("CT_API_URL", "https://api.predicted.gg").rstrip("/")
+API_KEY = os.environ.get("CT_API_KEY", "")
 COMMIT8 = os.environ.get("RACE_COMMIT8", "dev00000")
-STATE_FILE = os.environ.get("FOREX_STATE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json"))
-DRY = os.environ.get("DRY_RUN") == "1"
+STATE_FILE = os.environ.get(
+    "FOREX_STATE",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "state.json"),
+)
+DRY_RUN = os.environ.get("DRY_RUN", "") == "1"
 GROSS = float(os.environ.get("GROSS", "10"))
-CAP = float(os.environ.get("PAIR_CAP", "2.2"))
-SLICE = float(os.environ.get("SLICE_USD", "10000"))
+PAIR_CAP = float(os.environ.get("PAIR_CAP", "2.2"))
+SLICE_USD = float(os.environ.get("SLICE_USD", "10000"))
 GUARD_DD = float(os.environ.get("GUARD_DD", "0.02"))
-LOOKBACK = 10
+LOOKBACK = int(os.environ.get("LOOKBACK", "10"))
 
-PAIRS = {  # predicted.gg symbol -> Yahoo ticker
+# Simbol di predicted.gg -> ticker Yahoo Finance untuk data harga.
+PAIRS = {
     "AUD-USD.MASSIVE_FX": "AUDUSD=X",
     "EUR-GBP.MASSIVE_FX": "EURGBP=X",
     "EUR-JPY.MASSIVE_FX": "EURJPY=X",
@@ -45,195 +48,297 @@ PAIRS = {  # predicted.gg symbol -> Yahoo ticker
     "USD-JPY.MASSIVE_FX": "USDJPY=X",
     "USD-MXN.MASSIVE_FX": "USDMXN=X",
 }
-# USD value of one unit of base currency needs the pair price except when
-# base is USD (then 1 unit = $1) or quote is USD (price itself).
-USD_BASE = {"USD-CAD.MASSIVE_FX", "USD-CHF.MASSIVE_FX", "USD-JPY.MASSIVE_FX", "USD-MXN.MASSIVE_FX"}
+
+# Pair dengan USD sebagai base: satu unitnya bernilai satu dolar
+# dalam konvensi sizing bot ini.
+USD_BASE = {
+    "USD-CAD.MASSIVE_FX",
+    "USD-CHF.MASSIVE_FX",
+    "USD-JPY.MASSIVE_FX",
+    "USD-MXN.MASSIVE_FX",
+}
 
 
 def api(path, payload=None):
-    data = None if payload is None else json.dumps(payload).encode()
-    req = urllib.request.Request(
-        API + path, data=data,
-        headers={"Authorization": "Bearer " + KEY, "User-Agent": "walta-forex-reversion",
-                 "Content-Type": "application/json", "Accept": "application/json"},
-        method="GET" if payload is None else "POST")
-    last = None
-    for _ in range(4):
+    """Panggil API predicted.gg, GET bila payload kosong, POST bila ada.
+
+    Dicoba sampai 4 kali dengan jeda 2 detik antar percobaan.
+    """
+    body = None
+    method = "GET"
+    if payload is not None:
+        body = json.dumps(payload).encode("utf-8")
+        method = "POST"
+    last_error = None
+    for attempt in range(4):
+        request = urllib.request.Request(
+            API_URL + path,
+            data=body,
+            method=method,
+            headers={
+                "Authorization": "Bearer " + API_KEY,
+                "User-Agent": "walta-forex-reversion",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+        )
         try:
-            with urllib.request.urlopen(req, timeout=30) as r:
-                return json.loads(r.read().decode())
-        except Exception as e:  # positions endpoint drops chunked reads sometimes
-            last = e
-            time.sleep(2)
-    raise last
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.loads(response.read().decode("utf-8"))
+        except Exception as error:  # jaringan / HTTP sementara
+            last_error = error
+            if attempt < 3:
+                time.sleep(2)
+    raise last_error
 
 
 def yahoo_closes(ticker):
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?range=3mo&interval=1d"
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=30) as r:
-        doc = json.loads(r.read().decode())
-    closes = doc["chart"]["result"][0]["indicators"]["quote"][0]["close"]
-    return [c for c in closes if c]
+    """Ambil deret harga close harian 3 bulan dari Yahoo Finance."""
+    url = (
+        "https://query1.finance.yahoo.com/v8/finance/chart/"
+        + ticker
+        + "?range=3mo&interval=1d"
+    )
+    request = urllib.request.Request(
+        url, headers={"User-Agent": "Mozilla/5.0"}
+    )
+    with urllib.request.urlopen(request, timeout=30) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    result = data["chart"]["result"][0]
+    closes = result["indicators"]["quote"][0]["close"]
+    return [float(close) for close in closes if close]
 
 
 def load_state():
+    """Baca state dari STATE_FILE, atau mulai dari nilai awal."""
     try:
-        return json.load(open(STATE_FILE))
-    except Exception:
-        return {"seq": 1000, "day": None, "day_start_equity": None}
+        with open(STATE_FILE, "r", encoding="utf-8") as handle:
+            state = json.load(handle)
+    except (OSError, ValueError):
+        state = {}
+    state.setdefault("seq", 1000)
+    state.setdefault("day", None)
+    state.setdefault("day_start_equity", None)
+    return state
 
 
-def save_state(st):
-    tmp = STATE_FILE + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(st, f)
-    os.replace(tmp, STATE_FILE)
+def save_state(state):
+    """Tulis state secara atomik lewat file sementara + os.replace."""
+    tmp_path = STATE_FILE + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as handle:
+        json.dump(state, handle)
+    os.replace(tmp_path, STATE_FILE)
 
 
 def account_equity():
-    acc = api("/v1/account")
-    for d in acc.get("domains", []):
-        if d.get("domain") == "fx":
-            return float(d["domain_equity"])
-    return float(acc["cash"])
+    """Equity domain fx dari /v1/account, fallback ke cash."""
+    account = api("/v1/account")
+    for domain in account.get("domains", []):
+        if domain.get("domain") == "fx":
+            return float(domain["domain_equity"])
+    return float(account["cash"])
 
 
 def positions():
-    return {p["symbol"]: p for p in api("/v1/positions").get("items", []) if p["asset_class"] == "fx"}
+    """Posisi fx saat ini sebagai dict berdasarkan simbol."""
+    data = api("/v1/positions")
+    held = {}
+    for item in data.get("items", []):
+        if item.get("asset_class") == "fx":
+            held[item["symbol"]] = item
+    return held
 
 
 def target_weights():
+    """Bobot target fade10_20 dan harga terakhir tiap pair.
+
+    Sinyal mentah tiap pair adalah negatif return LOOKBACK hari.
+    Bobot diskalakan agar total gross sama dengan GROSS, dicap
+    +-PAIR_CAP per pair, lalu direnormalisasi ke GROSS dan dicap
+    sekali lagi supaya tidak ada pair yang melewati cap.
+    """
     raw = {}
     prices = {}
-    for sym, tick in PAIRS.items():
-        closes = yahoo_closes(tick)
-        if len(closes) <= LOOKBACK:
-            continue
-        prices[sym] = closes[-1]
-        raw[sym] = -(closes[-1] / closes[-1 - LOOKBACK] - 1.0)
-    total = sum(abs(v) for v in raw.values()) or 1.0
-    weights = {s: max(-CAP, min(CAP, GROSS * v / total)) for s, v in raw.items()}
-    # renormalise after cap so gross stays near target
-    g = sum(abs(w) for w in weights.values())
-    if g > 0:
-        weights = {s: w * GROSS / g for s, w in weights.items()}
-        weights = {s: max(-CAP, min(CAP, w)) for s, w in weights.items()}
+    for symbol, ticker in PAIRS.items():
+        closes = yahoo_closes(ticker)
+        prices[symbol] = closes[-1]
+        raw[symbol] = -(closes[-1] / closes[-1 - LOOKBACK] - 1.0)
+    total = sum(abs(value) for value in raw.values())
+    if total == 0:
+        return {symbol: 0.0 for symbol in PAIRS}, prices
+    weights = {
+        symbol: max(-PAIR_CAP, min(PAIR_CAP, GROSS * value / total))
+        for symbol, value in raw.items()
+    }
+    gross_now = sum(abs(value) for value in weights.values())
+    if gross_now > 0:
+        scale = GROSS / gross_now
+        weights = {
+            symbol: max(-PAIR_CAP, min(PAIR_CAP, value * scale))
+            for symbol, value in weights.items()
+        }
     return weights, prices
 
 
-def usd_per_unit(sym, price, prices):
-    if sym in USD_BASE:
+def usd_per_unit(symbol, price, prices):
+    """Nilai USD dari satu unit pair pada harga yang diberikan."""
+    if symbol in USD_BASE:
         return 1.0
-    if sym.endswith("-USD.MASSIVE_FX"):
+    if symbol.endswith("-USD.MASSIVE_FX"):
         return price
-    if sym == "EUR-JPY.MASSIVE_FX":
+    if symbol == "EUR-JPY.MASSIVE_FX":
         return price / prices["USD-JPY.MASSIVE_FX"]
-    if sym == "EUR-GBP.MASSIVE_FX":
+    if symbol == "EUR-GBP.MASSIVE_FX":
         return price * prices["GBP-USD.MASSIVE_FX"]
     return price
 
 
-def place(sym, side, qty, st):
-    st["seq"] += 1
-    tag = f"mf1.{COMMIT8}.{st['seq']}"
-    if DRY:
-        print(f"DRY {side} {sym} qty={qty:.0f} tag={tag}")
+def place(symbol, side, qty, state):
+    """Kirim satu order market IOC, kembalikan qty yang terisi."""
+    state["seq"] += 1
+    tag = "mf1.{}.{}".format(COMMIT8, state["seq"])
+    if DRY_RUN:
+        print("DRY {} {} {} qty={:.2f}".format(tag, side, symbol, qty))
         return {"filled": qty}
-    resp = api("/v1/orders", {"client_order_id": tag, "symbol": sym, "asset_class": "fx",
-                              "side": side, "type": "market", "qty": str(int(qty)),
-                              "time_in_force": "ioc"})
-    order = resp.get("order", resp)
+    response = api(
+        "/v1/orders",
+        {
+            "client_order_id": tag,
+            "symbol": symbol,
+            "asset_class": "fx",
+            "side": side,
+            "type": "market",
+            "qty": str(int(qty)),
+            "time_in_force": "ioc",
+        },
+    )
+    order = response.get("order", response)
     filled = float(order.get("filled_qty") or 0)
-    print(f"{side} {sym} qty={qty:.0f} filled={filled:.0f} tag={tag} status={order.get('status')}")
-    save_state(st)
+    print(
+        "{} {} {} qty={} filled={}".format(
+            tag, side, symbol, int(qty), filled
+        )
+    )
+    save_state(state)
     return {"filled": filled}
 
 
-def trade_delta(sym, delta_usd, price, st, prices):
-    """Trade delta_usd of notional in $SLICE slices; returns fills count."""
+def trade_delta(symbol, delta_usd, price, state, prices):
+    """Gerakkan posisi satu pair sebesar delta_usd, per slice.
+
+    Delta di bawah $500 diabaikan supaya tidak menghabiskan order
+    untuk penyesuaian receh. Mengembalikan jumlah slice terisi.
+    """
     if abs(delta_usd) < 500:
         return 0
     side = "buy" if delta_usd > 0 else "sell"
+    unit = usd_per_unit(symbol, price, prices)
     remaining = abs(delta_usd)
     fills = 0
     while remaining >= 500:
-        chunk = min(SLICE, remaining)
-        qty = chunk / usd_per_unit(sym, price, prices)
+        chunk = min(SLICE_USD, remaining)
+        qty = chunk / unit
         if qty < 1:
             break
-        got = place(sym, side, qty, st)
-        if got["filled"] > 0:
+        result = place(symbol, side, qty, state)
+        filled = result["filled"]
+        if filled > 0:
             fills += 1
-            remaining -= got["filled"] * usd_per_unit(sym, price, prices)
+            remaining -= filled * unit
         else:
-            remaining -= chunk  # refused/empty book: do not loop forever
-        if not DRY:
+            remaining -= chunk
+        if not DRY_RUN:
             time.sleep(0.3)
     return fills
 
 
-def flatten(st, equity):
+def flatten(state, equity):
+    """Tutup semua posisi fx yang terbuka. Kembalikan jumlah fill."""
     _, prices = target_weights()
-    pos = positions()
     fills = 0
-    for sym, p in pos.items():
-        qty = float(p["qty"])
+    for symbol, position in positions().items():
+        qty = float(position.get("qty") or 0)
         if qty == 0:
             continue
-        price = float(p["mark_price"])
-        fills += trade_delta(sym, -qty * usd_per_unit(sym, price, prices), price, st, prices)
+        mark = float(position.get("mark_price") or prices[symbol])
+        delta = -qty * usd_per_unit(symbol, mark, prices)
+        fills += trade_delta(symbol, delta, mark, state, prices)
+    print("flatten equity={:.2f} fills={}".format(equity, fills))
     return fills
 
 
-def rebalance(st, resize=False):
+def rebalance(state, resize=False):
+    """Sesuaikan posisi ke bobot target fade10_20.
+
+    Dengan resize=True posisi ditutup dulu lalu dibangun ulang dari
+    nol, berguna bila ukuran posisi lama sudah jauh dari target.
+    """
     equity = account_equity()
     weights, prices = target_weights()
-    print(f"equity={equity:.2f} gross_target={GROSS}x weights=" +
-          json.dumps({s: round(w, 3) for s, w in sorted(weights.items())}))
-    fills = 0
+    print("equity={:.2f} gross={}x".format(equity, GROSS))
+    for symbol in sorted(weights):
+        print("  {} weight={:+.4f}".format(symbol, weights[symbol]))
     if resize:
-        fills += flatten(st, equity)
+        flatten(state, equity)
         time.sleep(2)
         equity = account_equity()
-    pos = positions()
-    for sym, w in weights.items():
-        cur = float(pos[sym]["qty"]) * usd_per_unit(sym, float(pos[sym]["mark_price"]), prices) if sym in pos else 0.0
-        fills += trade_delta(sym, w * equity - cur, prices[sym], st, prices)
-    print(f"fills_this_run={fills} seq={st['seq']}")
-    return fills
+        print("resize equity={:.2f}".format(equity))
+    held = positions()
+    fills_this_run = 0
+    for symbol, weight in weights.items():
+        current = 0.0
+        position = held.get(symbol)
+        if position is not None:
+            qty = float(position.get("qty") or 0)
+            mark = float(position.get("mark_price") or prices[symbol])
+            current = qty * usd_per_unit(symbol, mark, prices)
+        delta = weight * equity - current
+        fills_this_run += trade_delta(
+            symbol, delta, prices[symbol], state, prices
+        )
+    print(
+        "fills_this_run={} seq={}".format(fills_this_run, state["seq"])
+    )
 
 
-def guard(st):
+def guard(state):
+    """Flatten bila equity hari ini turun GUARD_DD dari awal hari."""
     equity = account_equity()
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    if st.get("day") != today or not st.get("day_start_equity"):
-        st["day"] = today
-        st["day_start_equity"] = equity
-        save_state(st)
-    dd = equity / st["day_start_equity"] - 1.0
-    print(f"guard equity={equity:.2f} day_start={st['day_start_equity']:.2f} dd={dd:.4%}")
-    if dd <= -GUARD_DD:
-        print("GUARD TRIGGERED: flattening")
-        flatten(st, equity)
-        st["day_start_equity"] = account_equity()
-        save_state(st)
+    today = datetime.now(timezone.utc).date().isoformat()
+    if state.get("day") != today or not state.get("day_start_equity"):
+        state["day"] = today
+        state["day_start_equity"] = equity
+        save_state(state)
+        print(
+            "guard day={} day_start_equity={:.2f}".format(today, equity)
+        )
+        return
+    drawdown = equity / float(state["day_start_equity"]) - 1.0
+    print(
+        "guard equity={:.2f} day_start={:.2f} dd={:+.4%}".format(
+            equity, float(state["day_start_equity"]), drawdown
+        )
+    )
+    if drawdown <= -GUARD_DD:
+        print("GUARD TRIGGERED dd={:+.4%}".format(drawdown))
+        flatten(state, equity)
 
 
 def main():
     mode = os.environ.get("MODE", "rebalance")
-    st = load_state()
-    if st["seq"] < 1000:
-        st["seq"] = 1000
+    state = load_state()
+    if state["seq"] < 1000:
+        state["seq"] = 1000
+    print("mode={} dry_run={}".format(mode, DRY_RUN))
     if mode == "guard":
-        guard(st)
+        guard(state)
     elif mode == "flatten":
-        print("flatten fills=", flatten(st, account_equity()))
+        flatten(state, account_equity())
     elif mode == "resize":
-        rebalance(st, resize=True)
+        rebalance(state, resize=True)
     else:
-        rebalance(st)
-    save_state(st)
+        rebalance(state)
+    save_state(state)
 
 
 if __name__ == "__main__":
