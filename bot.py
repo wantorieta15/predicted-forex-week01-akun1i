@@ -85,7 +85,13 @@ def api(path, payload=None):
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
                 return json.loads(response.read().decode("utf-8"))
-        except Exception as error:  # jaringan / HTTP sementara
+        except urllib.error.HTTPError as error:
+            if error.code in (400, 409, 422):
+                raise
+            last_error = error
+            if attempt < 3:
+                time.sleep(2)
+        except Exception as error:  # jaringan sementara
             last_error = error
             if attempt < 3:
                 time.sleep(2)
@@ -194,24 +200,34 @@ def usd_per_unit(symbol, price, prices):
 
 
 def place(symbol, side, qty, notional_usd, state):
-    """Kirim satu order market notional GTC, kembalikan qty terisi."""
+    """Kirim satu order market notional GTC, kembalikan qty terisi.
+
+    HTTP 422 volume_cap: tunggu 65 detik, penanda retry supaya
+    trade_delta mengulang slice yang sama.
+    """
     state["seq"] += 1
     tag = "mf1.{}.{}".format(COMMIT8, state["seq"])
     if DRY_RUN:
         print("DRY {} {} {} qty={:.2f}".format(tag, side, symbol, qty))
         return {"filled": qty}
-    response = api(
-        "/v1/orders",
-        {
-            "client_order_id": tag,
-            "symbol": symbol,
-            "asset_class": "fx",
-            "side": side,
-            "type": "market",
-            "notional": "{:.2f}".format(notional_usd),
-            "time_in_force": "gtc",
-        },
-    )
+    payload = {
+        "client_order_id": tag,
+        "symbol": symbol,
+        "asset_class": "fx",
+        "side": side,
+        "type": "market",
+        "notional": "{:.2f}".format(notional_usd),
+        "time_in_force": "gtc",
+    }
+    try:
+        response = api("/v1/orders", payload)
+    except urllib.error.HTTPError as error:
+        save_state(state)
+        if error.code == 422:
+            print("{} {} {} volume_cap, tunggu 65s".format(tag, side, symbol))
+            time.sleep(65)
+            return {"filled": 0, "retry": True}
+        raise
     order = response.get("order", response)
     filled = float(order.get("filled_qty") or 0)
     print(
@@ -235,12 +251,18 @@ def trade_delta(symbol, delta_usd, price, state, prices):
     unit = usd_per_unit(symbol, price, prices)
     remaining = abs(delta_usd)
     fills = 0
+    retries = 0
     while remaining >= 500:
         chunk = min(SLICE_USD, remaining)
         qty = chunk / unit
         if qty < 1:
             break
         result = place(symbol, side, qty, chunk, state)
+        if result.get("retry"):
+            retries += 1
+            if retries > 30:
+                break
+            continue
         filled = result["filled"]
         if filled > 0:
             fills += 1
